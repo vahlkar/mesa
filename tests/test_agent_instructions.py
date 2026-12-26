@@ -1,6 +1,7 @@
 import importlib.machinery
 import importlib.util
 import io
+import os
 import re
 import tempfile
 import unittest
@@ -13,6 +14,25 @@ LOADER = importlib.machinery.SourceFileLoader("mesa_manager", str(ROOT / "mesa")
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 mesa = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(mesa)
+
+
+class ExternalAgentPathTests(unittest.TestCase):
+    def test_default_source_respects_vibe_home(self):
+        home = Path("/tmp/custom-vibe-home")
+        with patch.dict(os.environ, {"VIBE_HOME": str(home)}, clear=True):
+            self.assertEqual(mesa.external_agents_path(), home / "AGENTS.md")
+
+    def test_explicit_source_overrides_vibe_home(self):
+        source = Path("/tmp/dotfiles/agents/AGENTS.md")
+        with patch.dict(
+            os.environ,
+            {
+                "VIBE_HOME": "/tmp/ignored-vibe-home",
+                mesa.EXTERNAL_AGENTS_FILE_ENV: str(source),
+            },
+            clear=True,
+        ):
+            self.assertEqual(mesa.external_agents_path(), source)
 
 
 class RenderAgentInstructionsTests(unittest.TestCase):
@@ -116,10 +136,140 @@ class InstallAgentInstructionsTests(unittest.TestCase):
         self.addCleanup(self.tempdir.cleanup)
         self.data_dir = Path(self.tempdir.name) / "data"
         self.path = self.data_dir / "env" / "vibe" / "AGENTS.md"
+        self.external_path = Path(self.tempdir.name) / "host-vibe" / "AGENTS.md"
 
-    def install(self, image):
-        with patch.object(mesa, "DATA_DIR", self.data_dir), redirect_stderr(io.StringIO()):
+    def install(self, image, external_path=None):
+        source = self.external_path if external_path is None else external_path
+        with (
+            patch.object(mesa, "DATA_DIR", self.data_dir),
+            patch.object(mesa, "external_agents_path", return_value=source),
+            redirect_stderr(io.StringIO()),
+        ):
             return mesa.install_agent_instructions("env", image)
+
+    def write_external(self, content):
+        self.external_path.parent.mkdir(parents=True, exist_ok=True)
+        self.external_path.write_text(content)
+
+    def test_external_instructions_are_merged_refreshed_and_idempotent(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("Destination before\n")
+        self.write_external("External version one\n")
+
+        self.assertTrue(self.install("localhost/mesa:dev"))
+        first = self.path.read_text()
+        self.assertTrue(first.startswith("Destination before\n\n"))
+        self.assertEqual(first.count("External version one"), 1)
+        self.assertLess(first.index("External version one"), first.index("# Mesa AI"))
+
+        self.path.write_text(first + "Destination after\n")
+        self.write_external("External version two\n")
+        self.assertTrue(self.install("localhost/mesa:ide"))
+        updated = self.path.read_text()
+        self.assertTrue(updated.startswith("Destination before\n\n"))
+        self.assertTrue(updated.endswith("Destination after\n"))
+        self.assertNotIn("External version one", updated)
+        self.assertEqual(updated.count("External version two"), 1)
+        self.assertIn("## IDE image", updated)
+        self.assertNotIn("# Mesa AI agent instructions — `dev` image", updated)
+        self.assertEqual(updated.count(mesa.AGENT_INSTRUCTIONS_START), 1)
+        self.assertEqual(updated.count(mesa.AGENT_INSTRUCTIONS_END), 1)
+
+        self.assertTrue(self.install("localhost/mesa:ide"))
+        self.assertEqual(self.path.read_text(), updated)
+
+    def test_removed_external_file_is_removed_from_managed_block(self):
+        self.write_external("Temporary personal instructions\n")
+        self.assertTrue(self.install("localhost/mesa:dev"))
+        self.assertIn("Temporary personal instructions", self.path.read_text())
+
+        self.external_path.unlink()
+        self.assertTrue(self.install("localhost/mesa:dev"))
+        self.assertNotIn("Temporary personal instructions", self.path.read_text())
+
+    def test_external_symlink_is_followed_without_modifying_target(self):
+        target = Path(self.tempdir.name) / "dotfiles-AGENTS.md"
+        target.write_text("Dotfiles personal instructions\n")
+        original = target.read_bytes()
+        self.external_path.parent.mkdir(parents=True)
+        self.external_path.symlink_to(target)
+
+        self.assertTrue(self.install("localhost/mesa:base"))
+        self.assertIn("Dotfiles personal instructions", self.path.read_text())
+        self.assertEqual(target.read_bytes(), original)
+        self.assertTrue(self.external_path.is_symlink())
+
+    def test_non_regular_external_file_leaves_destination_untouched(self):
+        self.assertTrue(self.install("localhost/mesa:dev"))
+        before = self.path.read_bytes()
+        self.external_path.mkdir(parents=True)
+
+        self.assertFalse(self.install("localhost/mesa:ide"))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_external_mesa_block_is_replaced_rather_than_nested(self):
+        self.write_external(
+            f"Personal instructions\n{mesa.AGENT_INSTRUCTIONS_START}\n"
+            f"Stale Mesa instructions\n{mesa.AGENT_INSTRUCTIONS_END}\n"
+        )
+
+        self.assertTrue(self.install("localhost/mesa:dev"))
+        updated = self.path.read_text()
+        self.assertIn("Personal instructions", updated)
+        self.assertNotIn("Stale Mesa instructions", updated)
+        self.assertEqual(updated.count(mesa.AGENT_INSTRUCTIONS_START), 1)
+        self.assertEqual(updated.count(mesa.AGENT_INSTRUCTIONS_END), 1)
+
+    def test_malformed_external_file_leaves_destination_untouched(self):
+        self.assertTrue(self.install("localhost/mesa:dev"))
+        before = self.path.read_bytes()
+        self.write_external(f"{mesa.AGENT_INSTRUCTIONS_START}\nUnterminated\n")
+
+        self.assertFalse(self.install("localhost/mesa:ide"))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_normalization_cannot_expose_external_markers(self):
+        start = mesa.AGENT_INSTRUCTIONS_START.encode()
+        end = mesa.AGENT_INSTRUCTIONS_END.encode()
+        cases = (
+            b"  " + start + b"  \r\n",
+            b"  " + start + b"\r\nOld block\r\n" + end + b"  ",
+        )
+        self.path.parent.mkdir(parents=True)
+        self.external_path.parent.mkdir(parents=True)
+        for content in cases:
+            with self.subTest(content=content):
+                self.path.write_bytes(b"User\n")
+                self.external_path.write_bytes(content)
+                self.assertFalse(self.install("localhost/mesa:dev"))
+                self.assertEqual(self.path.read_bytes(), b"User\n")
+
+    def test_source_same_as_destination_is_rejected_without_modification(self):
+        start = mesa.AGENT_INSTRUCTIONS_START.encode()
+        end = mesa.AGENT_INSTRUCTIONS_END.encode()
+        cases = (
+            b"Personal instructions\n",
+            start + b"\nPERSONAL EXTERNAL INSTRUCTIONS\n" + end + b"\n",
+        )
+        self.path.parent.mkdir(parents=True)
+        for content in cases:
+            with self.subTest(content=content):
+                self.path.write_bytes(content)
+                self.assertFalse(
+                    self.install("localhost/mesa:dev", external_path=self.path)
+                )
+                self.assertEqual(self.path.read_bytes(), content)
+
+    def test_hardlinked_source_and_destination_are_rejected(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("Personal instructions\n")
+        self.external_path.parent.mkdir(parents=True)
+        os.link(self.path, self.external_path)
+        before = self.path.read_bytes()
+
+        self.assertFalse(self.install("localhost/mesa:dev"))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.external_path.read_bytes(), before)
 
     def test_update_preserves_user_content_and_is_idempotent(self):
         self.path.parent.mkdir(parents=True)
@@ -220,6 +370,16 @@ class InstallAgentInstructionsTests(unittest.TestCase):
         self.assertFalse(self.install("localhost/mesa:dev"))
         self.assertEqual(outside.read_bytes(), b"do not change")
         self.assertTrue(self.path.is_symlink())
+
+    def test_external_path_expansion_errors_are_contained(self):
+        with (
+            patch.object(mesa, "DATA_DIR", self.data_dir),
+            patch.dict(os.environ, {mesa.EXTERNAL_AGENTS_FILE_ENV: "~/AGENTS.md"}),
+            patch.object(Path, "expanduser", side_effect=RuntimeError("unresolvable home")),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertFalse(mesa.install_agent_instructions("env", "localhost/mesa:dev"))
+        self.assertFalse(self.path.exists())
 
     def test_update_errors_are_contained(self):
         with patch.object(mesa, "update_agent_instructions", side_effect=OSError("read-only")):

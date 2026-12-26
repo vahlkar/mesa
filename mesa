@@ -319,10 +319,27 @@ TMP_TMPFS_ARG = "--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,notmpcopyup"
 X11_SOCKET_DIR = "/home/researcher/.mesa/x11"
 AGENT_INSTRUCTIONS_START = "<!-- mesa:instructions:start -->"
 AGENT_INSTRUCTIONS_END = "<!-- mesa:instructions:end -->"
+EXTERNAL_AGENTS_FILE_ENV = "MESA_EXTERNAL_AGENTS_FILE"
 
 
 class AgentInstructionsError(ValueError):
     """An instruction file that cannot be updated without risking user content."""
+
+
+def external_agents_path():
+    """Return the optional host user-instruction file to merge into environments."""
+    try:
+        override = os.environ.get(EXTERNAL_AGENTS_FILE_ENV)
+        if override:
+            return Path(override).expanduser()
+        vibe_home = os.environ.get("VIBE_HOME")
+        if vibe_home:
+            return Path(vibe_home).expanduser() / "AGENTS.md"
+        return Path.home() / ".vibe" / "AGENTS.md"
+    except RuntimeError as error:
+        raise AgentInstructionsError(
+            f"could not resolve the external AGENTS.md path: {error}"
+        ) from error
 
 
 def render_agent_instructions(image):
@@ -389,6 +406,38 @@ def _agent_instruction_spans(existing):
     return starts[0], ends[0]
 
 
+def read_external_agent_instructions(source, destination):
+    """Read external instructions, omitting any old Mesa block they contain."""
+    try:
+        if source.resolve() == destination.resolve():
+            raise AgentInstructionsError(
+                f"{source} and {destination} refer to the same file; refusing to merge them"
+            )
+        if os.path.samefile(source, destination):
+            raise AgentInstructionsError(
+                f"{source} and {destination} are hardlinks to the same file; "
+                "refusing to merge them"
+            )
+    except FileNotFoundError:
+        pass
+    except RuntimeError as error:
+        raise AgentInstructionsError(f"could not resolve {source}: {error}") from error
+
+    try:
+        info = source.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise AgentInstructionsError(f"{source} is not a regular file")
+        content = source.read_bytes()
+    except FileNotFoundError:
+        return ""
+
+    span = _agent_instruction_spans(content)
+    if span is not None:
+        start, end = span
+        content = content[:start] + content[end:]
+    return content.decode().strip()
+
+
 def _write_agent_instructions(path, content, mode):
     """Atomically replace an instruction file, preserving its existing permissions."""
     descriptor, temporary = tempfile.mkstemp(prefix=".AGENTS.md.", dir=path.parent)
@@ -424,6 +473,12 @@ def update_agent_instructions(path, instructions, *, only_if_managed=False):
 
     newline = b"\r\n" if b"\r\n" in existing else b"\n"
     content_lines = instructions.strip().encode().splitlines()
+    # Validate the exact normalized payload so cleanup cannot expose a marker
+    # that was hidden by whitespace or line-ending normalization.
+    if _agent_instruction_spans(newline.join(content_lines)) is not None:
+        raise AgentInstructionsError(
+            "replacement instructions contain a managed block; leaving the file untouched"
+        )
     block = newline.join([
         AGENT_INSTRUCTIONS_START.encode(),
         *content_lines,
@@ -460,6 +515,14 @@ def install_agent_instructions(name, image):
                 file=sys.stderr,
             )
             instructions = unavailable_agent_instructions(image)
+
+        external = read_external_agent_instructions(external_agents_path(), path)
+        if external:
+            # Refresh the external text with the managed block instead of
+            # appending another copy on every container recreation. Unmanaged
+            # text already in the destination remains outside this block.
+            instructions = f"{external}\n\n{instructions.strip()}\n"
+
         path.parent.mkdir(parents=True, exist_ok=True)
         return update_agent_instructions(path, instructions, only_if_managed=only_if_managed)
     except (OSError, UnicodeError, AgentInstructionsError) as error:

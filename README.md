@@ -216,26 +216,43 @@ environment, rootless install options, and the persistent storage paths above.
 Other AGENTS-compatible agents can reuse the same file, although automatic
 loading from this location is Vibe-specific.
 
-Only the block between `<!-- mesa:instructions:start -->` and
-`<!-- mesa:instructions:end -->` is refreshed; user content outside it is
-preserved byte-for-byte. Malformed, duplicate, or reversed markers are left
-untouched with a warning. Unrecognized images receive a generic notice rather
-than stale built-in package claims. Instruction selection uses the exact
-built-in `localhost/mesa` tags as a naming convention, so custom images should
-use distinct tags.
+Mesa also merges an optional existing user-instruction file from the **host**:
+`$VIBE_HOME/AGENTS.md` when `VIBE_HOME` is set, otherwise `~/.vibe/AGENTS.md`.
+Set `MESA_EXTERNAL_AGENTS_FILE` to read a different host-side file, such as one
+in a dotfiles checkout. Symlinks to separate regular files are followed and a
+missing file is ignored. The source is never modified. If the source and
+destination resolve to the same file, including through a hardlink, the update
+is rejected. This is a host path, not a path inside the image's dotfiles clone.
 
-If the sources are unavailable, an unmarked user file is left untouched, while
-an existing managed block is replaced with an "unavailable" notice instead of
-carrying stale instructions into another image. Instruction update problems emit
-a warning and do not themselves prevent container creation; normal workspace and
-mount setup errors still apply.
+External text is placed before Mesa's text inside the same managed block. It is
+therefore refreshed or removed with its source instead of being duplicated on
+each recreation. Any old Mesa managed block in the external file is omitted to
+prevent nested markers. Other user content in the destination outside the
+block is preserved byte-for-byte.
+
+Only the block between `<!-- mesa:instructions:start -->` and
+`<!-- mesa:instructions:end -->` is refreshed. Malformed, duplicate, or reversed
+markers in either the external file or the destination leave the destination
+untouched with a warning. Validation also applies after normalization so
+whitespace cleanup cannot expose nested markers. Unrecognized images receive a
+generic notice rather than stale built-in package claims. Instruction selection
+uses the exact `localhost/mesa` tags as a naming convention, so custom images
+should use distinct tags.
+
+If Mesa's own sources are unavailable, an unmarked user file is left
+untouched, while an existing managed block is replaced with an "unavailable"
+notice instead of carrying stale instructions into another image. Instruction
+update problems emit a warning and do not themselves prevent container
+creation; normal workspace and mount setup errors still apply.
 
 Recreate an environment's container to refresh its instructions after changing
-the sources; instruction changes do not require an image rebuild. Vibe's normal
-precedence still applies, so project-level `AGENTS.md` files closer to the
-working directory can override these user-level instructions. Update the source
-files whenever the corresponding image packages change, and rebuild the image
-and its descendants so the tag's actual contents and instructions stay in sync.
+either the Mesa sources or the external file; stopping and starting the same
+container does not regenerate the file. Instruction changes do not require an
+image rebuild. Vibe's normal precedence still applies, so project-level
+`AGENTS.md` files closer to the working directory can override the combined
+user-level instructions. Update the Mesa source files whenever the
+corresponding image packages change, and rebuild the image and its descendants
+so the tag's actual contents and instructions stay in sync.
 
 ## Images
 
