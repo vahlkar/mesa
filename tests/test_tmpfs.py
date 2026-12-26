@@ -57,6 +57,12 @@ class ContainerTmpfsTests(unittest.TestCase):
         self.assertNotIn(f"/tmp/.X11-unix:{mesa.X11_SOCKET_DIR}:Z", args)
         self.assertFalse(any(arg.startswith("MESA_X11_SOCKET_DIR=") for arg in args))
 
+    def test_every_container_has_a_signal_forwarding_init(self):
+        for image in (*sorted(mesa.BUILTIN_IMAGES), "docker.io/library/archlinux"):
+            with self.subTest(image=image):
+                args = self.create_args(image, set())
+                self.assertIn("--init", args)
+
     def test_base_image_installs_entrypoint(self):
         dockerfile = (ROOT / "Dockerfile").read_text()
         self.assertIn("COPY mesa-entrypoint.sh /usr/local/bin/mesa-entrypoint", dockerfile)

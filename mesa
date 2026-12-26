@@ -658,6 +658,11 @@ def create_container(name, image, sockets):
     runtime_dir = f"/run/user/{HOST_UID}"
     args = [
         "run", "-d", "--name", container(name), "--replace",
+        # Without an init, sleep infinity is PID 1 and ignores SIGTERM;
+        # podman stop then waits 10 seconds before resorting to SIGKILL.
+        # Podman supplies catatonit from the host to forward signals and reap
+        # children. This applies to custom images too and needs no image rebuild.
+        "--init",
         "--userns=keep-id",
         "--cap-add=NET_RAW", "--cap-add=NET_ADMIN",
         "--network=host",

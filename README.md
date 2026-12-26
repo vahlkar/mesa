@@ -100,6 +100,13 @@ An environment exists as long as its data workspace exists
   or `data only` (no container at the moment), plus the image and socket set
   it was created with.
 
+Containers are created with Podman's `--init`, which supplies Catatonit as PID 1
+to forward signals and reap children. Without it, `sleep infinity` runs as PID 1
+and ignores SIGTERM, making `podman stop` wait ten seconds before using SIGKILL.
+Containers created before this change must be recreated once to get the init
+process; this does **not** require an image rebuild and `mesa rm <name>` keeps
+the environment's persistent data.
+
 If no name is given, the configured default is used (`mesa config default <name>`,
 stored under `~/.config/mesa/config`); it falls back to `default` when unset.
 
@@ -326,8 +333,9 @@ Run the regression tests (no container runtime required):
 python -m unittest discover -s tests -v
 ```
 
-These tests mock Podman argument generation. Actual tmpfs stop/start behavior
-and X11 socket access still require an integration test on a Podman host.
+These tests mock Podman argument generation. Actual init/SIGTERM shutdown,
+tmpfs stop/start behavior, and X11 socket access still require an integration
+test on a Podman host.
 
 ## License
 
