@@ -15,7 +15,7 @@ FROM localhost/mesa:dev
 USER root
 RUN pacman -Syu --noconfirm && pacman -S --noconfirm --needed \
         nmap tcpdump wireshark-cli metasploit sqlmap hydra john \
-        radare2 binwalk freetype2 fontconfig ttf-dejavu \
+        radare2 binwalk whois socat freetype2 fontconfig ttf-dejavu \
         mitmproxy proxychains-ng nss gtk3 alsa-lib mesa && \
     pacman -Scc --noconfirm          # clean cache -> small image
 

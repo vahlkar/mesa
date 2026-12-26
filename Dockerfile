@@ -9,13 +9,14 @@ RUN printf 'Server = https://mirror.init7.net/archlinux/$repo/os/$arch\n' \
     echo 'en_US.UTF-8 UTF-8' > /etc/locale.gen && locale-gen && \
     echo 'LANG=en_US.UTF-8' > /etc/locale.conf
 
-# --- Base toolset: shell, editor, and Python. Edit here, then `mesa build`.
-# Heavier tooling lives in the variants under images/ (dev, security, ide).
+# --- Base toolset: shell, editor, archives, documentation, and Python.
+# Edit here, then `mesa build`. Heavier tooling lives in the variants under
+# images/ (dev, security, ide).
 # python-filelock is an undeclared dependency of python-pipx 1.18 (Arch
 # packaging bug); without it every 'pipx install' crashes.
 RUN pacman -Syu --noconfirm && pacman -S --noconfirm --needed \
         less file git openssh curl wget ripgrep fd tmux vim fish jq bind \
-        xclip wl-clipboard \
+        unzip 7zip man-db man-pages xclip wl-clipboard \
         python python-pipx python-filelock uv && \
     pacman -Scc --noconfirm          # clean cache -> small image
 

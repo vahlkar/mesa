@@ -12,12 +12,13 @@ away, and keep your files (or wipe everything with one command).
 - `mesa` — the manager script (build, create, attach, destroy environments)
 - `Dockerfile` — the **base** image: a lean Arch Linux with `fish`, `tmux`,
   `vim`, `python` (plus `pipx`, `uv`), `git`, `openssh`, `curl`/`wget`,
-  `ripgrep`, `fd`, `jq`, `less`, `file`, `bind` (dig/dns), your dotfiles,
-  and the Mistral Vibe coding agent
+  `ripgrep`, `fd`, `jq`, `less`, `file`, `bind` (dig/dns), `unzip`/`7zip`,
+  `man-db`/`man-pages`, your dotfiles, and the Mistral Vibe coding agent
 - `images/` — image variants, stacked: `dev` (build/debug toolchain:
-  `base-devel`, `gdb`, micromamba) on the base; `security` (offensive and
-  reverse-engineering tools plus Burp Suite Professional) and `ide`
-  (VS Code, `jdk-openjdk`, Playwright with Chromium) on `dev`
+  `base-devel`, `gdb`, Node.js/`npm`/`npx`, `github-cli`/`glab`, micromamba)
+  on the base; `security` (offensive and reverse-engineering tools plus Burp
+  Suite Professional) and `ide` (VS Code, `jdk-openjdk`, Playwright with
+  Chromium) on `dev`
 - Rootless containers with `--userns=keep-id`, so bind-mounted files are owned
   by your host user instead of root
 - GUI support: the `--gui` socket set grafts your Wayland/X11 sockets and
@@ -26,6 +27,8 @@ away, and keep your files (or wipe everything with one command).
 - `micromamba` (aliased to `m`) in the `dev` variant, the Mistral Vibe coding
   agent (`vibe`, installed as a uv tool under `~/.local/bin`), dotfiles, and
   `fish` preinstalled in the image
+- Node.js, `npm`, and `npx` in `dev` (and therefore `ide`/`security`); npm's
+  global prefix is `~/.local`, so global installs work without root
 
 ## Requirements
 
@@ -198,12 +201,21 @@ Variants live one per directory under `images/`. Each variant's
 
 | Variant | Builds on | Adds |
 | --- | --- | --- |
-| `dev` | base | `base-devel`, `gdb`, micromamba (`m`) |
-| `security` | `dev` | `nmap`, `tcpdump`, `wireshark-cli`, `metasploit`, `sqlmap`, `hydra`, `john`, `radare2`, `binwalk`, Burp Suite Professional |
+| `dev` | base | `base-devel`, `gdb`, Node.js, `npm`/`npx`, `github-cli`, `glab`, micromamba (`m`) |
+| `security` | `dev` | `nmap`, `tcpdump`, `wireshark-cli`, `metasploit`, `sqlmap`, `hydra`, `john`, `radare2`, `binwalk`, `whois`, `socat`, `mitmproxy`, `proxychains-ng`, Burp Suite Professional |
 | `ide` | `dev` | VS Code (`code`), `jdk-openjdk`, Playwright with Chromium |
 
 Notes on the variants' extra tooling:
 
+- **Node.js / npm** (`dev`, inherited by `ide` and `security`): Arch's `npm`
+  package pulls in `nodejs` and `node-gyp` and provides both `npm` and `npx`.
+  `NPM_CONFIG_PREFIX` points to `/home/researcher/.local`, whose `bin`
+  directory is already on `PATH`, so `npm install -g <package>` works as the
+  unprivileged user. Global packages installed at runtime live in the
+  container home and are lost when the container is recreated; project-local
+  `node_modules` under `/workspace` persists. The standard native-module
+  build path is covered by `base-devel` and the base image's Python, although
+  individual modules can still need project-specific system libraries.
 - **Burp Suite Professional** (`security`): PortSwigger ships a single
   installer for Community and Professional; the image installs it
   unattended as the normal user into `~/.local/share/burpsuite`, with a
