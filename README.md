@@ -165,6 +165,7 @@ Environment data lives under `~/.local/share/mesa/` (respects `XDG_DATA_HOME`):
 ~/.local/share/mesa/<name>/workspace   # mounted at /workspace in the container
 ~/.local/share/mesa/<name>/vibe        # mounted at /home/researcher/.vibe in the container
 ~/.local/share/mesa/<name>/fish        # mounted at /home/researcher/.local/share/fish in the container
+~/.local/share/mesa/<name>/java-prefs  # mounted at /home/researcher/.java/.userPrefs in the container
 ~/.local/share/mesa/<name>/env         # environment metadata (its image, socket set)
 ```
 
@@ -183,6 +184,39 @@ history (`~/.local/share/fish`), and Burp Suite's license
 hold runtime-created state alone — a mount over a directory containing
 image-baked content (dotfiles symlinks, tool installs) shadows it and
 breaks the image.
+
+## AI agent instructions
+
+For built-in images, creating or recreating a container renders
+`agent-instructions/common.md` and the appropriate inherited image layers into
+a managed block in `~/.local/share/mesa/<name>/vibe/AGENTS.md`. That file is
+mounted at `~/.vibe/AGENTS.md`, which Vibe loads as user-level instructions
+under its default user/project context configuration. The generated
+instructions identify the current image and describe its image-baked packages,
+environment, rootless install options, and the persistent storage paths above.
+Other AGENTS-compatible agents can reuse the same file, although automatic
+loading from this location is Vibe-specific.
+
+Only the block between `<!-- mesa:instructions:start -->` and
+`<!-- mesa:instructions:end -->` is refreshed; user content outside it is
+preserved byte-for-byte. Malformed, duplicate, or reversed markers are left
+untouched with a warning. Unrecognized images receive a generic notice rather
+than stale built-in package claims. Instruction selection uses the exact
+built-in `localhost/mesa` tags as a naming convention, so custom images should
+use distinct tags.
+
+If the sources are unavailable, an unmarked user file is left untouched, while
+an existing managed block is replaced with an "unavailable" notice instead of
+carrying stale instructions into another image. Instruction update problems emit
+a warning and do not themselves prevent container creation; normal workspace and
+mount setup errors still apply.
+
+Recreate an environment's container to refresh its instructions after changing
+the sources; instruction changes do not require an image rebuild. Vibe's normal
+precedence still applies, so project-level `AGENTS.md` files closer to the
+working directory can override these user-level instructions. Update the source
+files whenever the corresponding image packages change, and rebuild the image
+and its descendants so the tag's actual contents and instructions stay in sync.
 
 ## Images
 
@@ -271,6 +305,14 @@ already-built parent image is still reused).
 
 Environments created before this file existed have no recorded image; they
 use the configured default and record it on their next container creation.
+
+## Tests
+
+Run the agent-instruction regression tests (no container runtime required):
+
+```sh
+python -m unittest discover -s tests -v
+```
 
 ## License
 

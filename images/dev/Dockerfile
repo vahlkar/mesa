@@ -11,6 +11,8 @@ RUN pacman -Syu --noconfirm && pacman -S --noconfirm --needed \
 
 # micromamba (aliased to m), installed as the researcher user
 USER researcher
+# Make micromamba and m visible to every exec, not only login shells.
+ENV PATH="/home/researcher/bin:${PATH}"
 # Keep global npm installs rootless; the base image already has ~/.local/bin
 # on PATH. Arch's npm package pulls in nodejs and node-gyp and provides npx.
 ENV NPM_CONFIG_PREFIX=/home/researcher/.local

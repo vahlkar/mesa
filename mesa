@@ -28,6 +28,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -306,6 +307,162 @@ PERSISTENT_MOUNTS = (
     ("java-prefs", "/home/researcher/.java/.userPrefs"),
 )
 
+AGENT_IMAGE_LAYERS = {
+    "localhost/mesa:latest": ("base",),
+    "localhost/mesa:base": ("base",),
+    "localhost/mesa:dev": ("base", "dev"),
+    "localhost/mesa:ide": ("base", "dev", "ide"),
+    "localhost/mesa:security": ("base", "dev", "security"),
+}
+AGENT_INSTRUCTIONS_START = "<!-- mesa:instructions:start -->"
+AGENT_INSTRUCTIONS_END = "<!-- mesa:instructions:end -->"
+
+
+class AgentInstructionsError(ValueError):
+    """An instruction file that cannot be updated without risking user content."""
+
+
+def render_agent_instructions(image):
+    """Render common and inherited image instructions, or None if sources are unavailable."""
+    layers = AGENT_IMAGE_LAYERS.get(image)
+    if layers is None:
+        return (
+            "# Mesa AI agent instructions — unrecognized image\n\n"
+            "The selected image is not one of mesa's built-in `base`/`latest`, "
+            "`dev`, `ide`, or `security` images. No built-in package list is "
+            "asserted; inspect the actual environment and its documentation. "
+            "Do not assume that package instructions for another mesa image apply."
+        )
+
+    source_dir = ROOT / "agent-instructions"
+    try:
+        sections = [(source_dir / "common.md").read_text()]
+        sections.extend((source_dir / f"{layer}.md").read_text() for layer in layers)
+    except (OSError, UnicodeError):
+        return None
+
+    heading = f"# Mesa AI agent instructions — `{layers[-1]}` image\n\n"
+    return heading + "\n\n".join(section.strip() for section in sections) + "\n"
+
+
+def unavailable_agent_instructions(image):
+    """Replace stale managed instructions when their sources cannot be read."""
+    layers = AGENT_IMAGE_LAYERS.get(image)
+    variant = layers[-1] if layers else "unrecognized"
+    return (
+        f"# Mesa AI agent instructions — `{variant}` image (unavailable)\n\n"
+        "Mesa could not read its instruction sources, so no package list is asserted. "
+        "Do not rely on instructions from a different image. Recreate this environment "
+        "with the complete mesa source directory to refresh these instructions."
+    )
+
+
+def _agent_instruction_spans(existing):
+    """Return the managed block's byte span, None if absent, or reject ambiguous markers."""
+    start_marker = AGENT_INSTRUCTIONS_START.encode()
+    end_marker = AGENT_INSTRUCTIONS_END.encode()
+    starts = []
+    ends = []
+    offset = 0
+    for line in existing.splitlines(keepends=True):
+        if line.endswith(b"\r\n"):
+            content = line[:-2]
+        elif line.endswith((b"\n", b"\r")):
+            content = line[:-1]
+        else:
+            content = line
+        if content == start_marker:
+            starts.append(offset)
+        elif content == end_marker:
+            ends.append(offset + len(content))
+        offset += len(line)
+
+    if not starts and not ends:
+        return None
+    if len(starts) != 1 or len(ends) != 1 or starts[0] > ends[0]:
+        raise AgentInstructionsError(
+            "expected no markers or exactly one ordered marker pair; leaving the file untouched"
+        )
+    return starts[0], ends[0]
+
+
+def _write_agent_instructions(path, content, mode):
+    """Atomically replace an instruction file, preserving its existing permissions."""
+    descriptor, temporary = tempfile.mkstemp(prefix=".AGENTS.md.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def update_agent_instructions(path, instructions, *, only_if_managed=False):
+    """Update one managed block while preserving every byte outside it."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        existing = b""
+        mode = None
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            raise AgentInstructionsError(f"{path} is not a regular file; leaving it untouched")
+        existing = path.read_bytes()
+        mode = stat.S_IMODE(info.st_mode)
+
+    span = _agent_instruction_spans(existing)
+    if span is None and only_if_managed:
+        return False
+
+    newline = b"\r\n" if b"\r\n" in existing else b"\n"
+    content_lines = instructions.strip().encode().splitlines()
+    block = newline.join([
+        AGENT_INSTRUCTIONS_START.encode(),
+        *content_lines,
+        AGENT_INSTRUCTIONS_END.encode(),
+    ])
+    if span is not None:
+        start, end = span
+        updated = existing[:start] + block + existing[end:]
+    elif not existing:
+        updated = block + newline
+    else:
+        separator = newline if existing.endswith((b"\n", b"\r")) else newline * 2
+        updated = existing + separator + block + newline
+
+    if updated != existing:
+        _write_agent_instructions(path, updated, mode)
+    return True
+
+
+def install_agent_instructions(name, image):
+    """Install instructions without preventing container creation on update errors."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in {".", ".."}:
+        print(f"warning: unsafe environment name {name!r}; skipping AI instructions", file=sys.stderr)
+        return False
+
+    path = DATA_DIR / name / "vibe" / "AGENTS.md"
+    try:
+        instructions = render_agent_instructions(image)
+        only_if_managed = instructions is None
+        if only_if_managed:
+            print(
+                f"warning: AI instruction sources for {name!r} are unavailable; "
+                "marking any existing managed block as unavailable",
+                file=sys.stderr,
+            )
+            instructions = unavailable_agent_instructions(image)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return update_agent_instructions(path, instructions, only_if_managed=only_if_managed)
+    except (OSError, UnicodeError, AgentInstructionsError) as error:
+        print(f"warning: could not update AI instructions for {name!r}: {error}", file=sys.stderr)
+        return False
+
 
 def resolve_name(args):
     return args[0] if args else (cfg_get("default") or "default")
@@ -492,6 +649,7 @@ def cmd_build(args):
 def create_container(name, image, sockets):
     if not image_exists(image):
         die_missing_image(image)
+    install_agent_instructions(name, image)
     ws = workspace_dir(name)
     runtime_dir = f"/run/user/{HOST_UID}"
     args = [
