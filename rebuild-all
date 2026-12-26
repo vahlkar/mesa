@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Rebuild every Mesa image and recreate existing containers in place."""
+
+import importlib.machinery
+import importlib.util
+import re
+import shlex
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+LOADER = importlib.machinery.SourceFileLoader("mesa_manager_rebuild_all", str(ROOT / "mesa"))
+SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
+mesa = importlib.util.module_from_spec(SPEC)
+LOADER.exec_module(mesa)
+
+USAGE = """Usage: ./rebuild-all [-y|--yes]
+
+Build the base image and every variant in dependency order, then recreate all
+running and stopped containers without attaching to them. Each container keeps
+its recorded image, socket flags, and running/stopped status. Persistent host
+data is kept; container-layer changes are lost. Replacement is not
+transactional. Entries without complete recorded metadata are skipped rather
+than assigned current defaults. Invalid variant names, escape directives,
+dynamic image references, and continued FROM lines are rejected before builds.
+
+  -y, --yes  skip the confirmation prompt
+  -h, --help show this help
+"""
+
+
+@dataclass(frozen=True)
+class Environment:
+    name: str
+    status: str
+
+
+@dataclass(frozen=True)
+class Target:
+    name: str
+    status: str
+    image: str
+    sockets: frozenset
+
+
+class TargetError(ValueError):
+    """An environment cannot be recreated without guessing its configuration."""
+
+
+def run_command(args):
+    return subprocess.run(args, check=True)
+
+
+def capture_command(args):
+    return subprocess.run(args, check=True, capture_output=True, text=True)
+
+
+def local_variant(reference):
+    prefix = "localhost/mesa:"
+    if not reference.startswith(prefix):
+        return None
+    name = reference[len(prefix):]
+    return "base" if name == "latest" else name
+
+
+def dockerfile_references(path):
+    """Return explicit image references from every FROM, or reject unsafe ambiguity."""
+    references = []
+    for raw_line in path.read_text().splitlines():
+        stripped = raw_line.lstrip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            if re.match(r"#\s*escape\s*=", stripped, re.IGNORECASE):
+                raise RuntimeError(f"escape directives are not supported in {path}")
+            continue
+        if stripped.split(None, 1)[0].upper() != "FROM":
+            continue
+        if raw_line.rstrip().endswith(("\\", "`")):
+            raise RuntimeError(f"continued FROM line is not supported in {path}")
+        try:
+            tokens = shlex.split(raw_line, comments=True)
+        except ValueError as error:
+            raise RuntimeError(f"could not parse {path}: {error}") from error
+        if tokens and tokens[-1] in ("\\", "`"):
+            raise RuntimeError(f"continued FROM line is not supported in {path}")
+
+        index = 1
+        while index < len(tokens) and tokens[index].startswith("--"):
+            if not tokens[index].startswith("--platform="):
+                raise RuntimeError(
+                    f"unsupported FROM option '{tokens[index]}' in {path}"
+                )
+            index += 1
+        if index >= len(tokens):
+            raise RuntimeError(f"FROM has no image reference in {path}")
+        reference = tokens[index]
+        if "$" in reference:
+            raise RuntimeError(f"dynamic FROM reference '{reference}' in {path} is not supported")
+        references.append(reference)
+
+    if not references:
+        raise RuntimeError(f"no FROM image reference found in {path}")
+    return references
+
+
+def build_order():
+    """Return base and all variants, with every local parent before its child."""
+    dockerfiles = {
+        path.parent.name: path
+        for path in (ROOT / "images").glob("*/Dockerfile")
+    }
+    reserved = sorted({"base", "latest"} & set(dockerfiles))
+    if reserved:
+        raise RuntimeError(
+            f"reserved variant name(s) not allowed: {', '.join(reserved)}"
+        )
+    invalid = sorted(
+        name
+        for name in dockerfiles
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name)
+    )
+    if invalid:
+        raise RuntimeError(f"invalid variant name(s): {', '.join(invalid)}")
+
+    order = []
+    visiting = set()
+    visited = set()
+
+    def visit(name):
+        if name in visited:
+            return
+        if name in visiting:
+            raise RuntimeError(f"cycle in local image dependencies at '{name}'")
+        visiting.add(name)
+        for reference in dockerfile_references(dockerfiles[name]):
+            parent = local_variant(reference)
+            if parent is None or parent == "base":
+                continue  # External parents and the already-scheduled base need no visit.
+            if parent not in dockerfiles:
+                raise RuntimeError(
+                    f"image '{name}' depends on missing local variant '{parent}'"
+                )
+            visit(parent)
+        visiting.remove(name)
+        visited.add(name)
+        order.append(name)
+
+    for name in sorted(dockerfiles):
+        visit(name)
+    return ["base", *order]
+
+
+def build_images(order):
+    for name in order:
+        print(f"==> Building image '{name}'", flush=True)
+        run_command([str(ROOT / "mesa"), "build", name])
+
+
+def list_environments():
+    """List only existing containers; data-only environments are not recreated."""
+    result = capture_command([str(ROOT / "mesa"), "ls"])
+    environments = []
+    for line in result.stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 4:
+            raise RuntimeError(f"could not parse 'mesa ls' line: {line!r}")
+        name, status, _, _ = fields
+        if status in ("running", "stopped"):
+            environments.append(Environment(name, status))
+    return environments
+
+
+def recorded_value(name, key):
+    """Return a recorded value, distinguishing an empty value from a missing key."""
+    try:
+        lines = mesa.env_file(name).read_text().splitlines()
+    except FileNotFoundError:
+        return None
+    for line in reversed(lines):
+        if line.startswith(f"{key}="):
+            return line.split("=", 1)[1]
+    return None
+
+
+def load_target(environment):
+    name = environment.name
+    try:
+        image = recorded_value(name, "image")
+        recorded_sockets = recorded_value(name, "sockets")
+    except OSError as error:
+        raise TargetError(f"{name}: could not read metadata: {error}") from error
+
+    missing = [
+        key
+        for key, value in (("image", image), ("sockets", recorded_sockets))
+        if value is None or (key == "image" and not value)
+    ]
+    if missing:
+        raise TargetError(
+            f"{name}: missing recorded {', '.join(missing)}; skipping instead of using defaults"
+        )
+
+    if recorded_sockets in ("", "none", "-"):
+        sockets = frozenset()
+    else:
+        sockets = frozenset(mesa.parse_socket_set(recorded_sockets))
+    unknown = sockets - set(mesa.SOCKET_FLAGS)
+    if unknown:
+        raise TargetError(
+            f"{name}: unknown recorded socket flags: {', '.join(sorted(unknown))}"
+        )
+    return Target(name, environment.status, image, sockets)
+
+
+def prepare_targets(environments):
+    targets = []
+    errors = []
+    for environment in environments:
+        try:
+            targets.append(load_target(environment))
+        except TargetError as error:
+            errors.append(str(error))
+    return targets, errors
+
+
+def print_plan(targets, errors):
+    for error in errors:
+        print(f"warning: {error}", file=sys.stderr)
+    if not targets:
+        print("No running or stopped containers to recreate.")
+        return
+
+    print("Recreation plan (image, socket flags, and status will be preserved):")
+    for target in targets:
+        sockets = mesa.format_socket_set(target.sockets) or "none"
+        print(f"  {target.name}\t{target.status}\t{target.image}\t{sockets}")
+    running = [target.name for target in targets if target.status == "running"]
+    if running:
+        print(f"Running containers will be interrupted: {', '.join(running)}")
+    print("Persistent host data is kept; container-layer changes are lost.")
+    print(
+        "Replacement is not transactional; a failed replacement may leave "
+        "no working container."
+    )
+
+
+def replacement_status(name):
+    container_name = mesa.container(name)
+    try:
+        output = mesa.podman_output(
+            "ps", "-a", "--format", "{{.Names}}\t{{.Status}}"
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f"could not verify status of '{name}': {error}") from error
+
+    for line in output.splitlines():
+        candidate, separator, status = line.partition("\t")
+        if candidate != container_name:
+            continue
+        if not separator:
+            raise RuntimeError(f"could not parse status of '{name}': {line!r}")
+        normalized = status.strip().lower()
+        if normalized == "up" or normalized.startswith("up "):
+            return "running"
+        if normalized.startswith(
+            ("exited", "created", "dead", "paused", "configured", "stopped")
+        ):
+            return "stopped"
+        raise RuntimeError(f"unrecognized status of '{name}': {status!r}")
+    return "missing"
+
+
+def recreate_target(target):
+    # create_container uses 'podman run -d --replace', so no interactive shell
+    # or separate 'mesa rm' is needed. Ensure the bind-mount source exists.
+    mesa.workspace_dir(target.name).mkdir(parents=True, exist_ok=True)
+    try:
+        mesa.create_container(target.name, target.image, set(target.sockets))
+    except (SystemExit, OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        try:
+            actual = replacement_status(target.name)
+        except RuntimeError as status_error:
+            raise RuntimeError(
+                f"{target.name}: creation failed ({error}); {status_error}"
+            ) from error
+        raise RuntimeError(
+            f"{target.name}: creation failed ({error}); "
+            f"current container status is {actual}"
+        ) from error
+
+    if target.status == "stopped":
+        try:
+            mesa.podman("stop", mesa.container(target.name))
+        except (OSError, subprocess.CalledProcessError) as error:
+            try:
+                actual = replacement_status(target.name)
+            except RuntimeError as status_error:
+                raise RuntimeError(
+                    f"{target.name}: stop failed ({error}); {status_error}"
+                ) from error
+            raise RuntimeError(
+                f"{target.name}: stop failed ({error}); replacement is {actual}"
+            ) from error
+
+    actual = replacement_status(target.name)
+    if actual != target.status:
+        raise RuntimeError(
+            f"{target.name}: expected status {target.status}, found {actual}"
+        )
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if args in (["-h"], ["--help"]):
+        print(USAGE)
+        return 0
+    if args not in ([], ["-y"], ["--yes"]):
+        print(USAGE, file=sys.stderr)
+        return 2
+    assume_yes = bool(args)
+
+    try:
+        order = build_order()
+        targets, errors = prepare_targets(list_environments())
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(f"rebuild-all: {error}", file=sys.stderr)
+        return 1
+
+    print_plan(targets, errors)
+    if not assume_yes:
+        question = (
+            "Build all images and recreate these containers?"
+            if targets else "Build all images?"
+        )
+        if not mesa.confirm(question):
+            print("Aborted.")
+            return 1
+
+    try:
+        build_images(order)
+    except subprocess.CalledProcessError as error:
+        print("rebuild-all: image build failed; no containers were recreated", file=sys.stderr)
+        return error.returncode or 1
+    except OSError as error:
+        print(f"rebuild-all: image build failed; no containers were recreated: {error}", file=sys.stderr)
+        return 1
+
+    failures = []
+    for target in targets:
+        print(f"==> Recreating '{target.name}'", flush=True)
+        try:
+            recreate_target(target)
+        except SystemExit as error:
+            failures.append((target.name, f"exit status {error.code}"))
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+            failures.append((target.name, str(error)))
+        else:
+            print(f"    {target.name}: recreated ({target.status})")
+
+    for name, error in failures:
+        print(f"error: {name}: {error}", file=sys.stderr)
+    if failures:
+        print(f"rebuild-all: {len(failures)} container(s) failed", file=sys.stderr)
+        return 1
+    if errors:
+        print(f"rebuild-all: {len(errors)} environment(s) were skipped", file=sys.stderr)
+        return 1
+
+    print(f"Done: built {len(order)} image(s) and recreated {len(targets)} container(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

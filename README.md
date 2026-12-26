@@ -110,6 +110,38 @@ the environment's persistent data.
 If no name is given, the configured default is used (`mesa config default <name>`,
 stored under `~/.config/mesa/config`); it falls back to `default` when unset.
 
+### Rebuilding all images and containers
+
+```sh
+./rebuild-all          # show the plan and ask for confirmation
+./rebuild-all --yes    # skip the confirmation prompt
+```
+
+The script builds the base image and every variant under `images/` in local
+dependency order. All `FROM` stages are inspected, including `--platform` forms.
+Dynamic image references or continued `FROM` lines, escape directives,
+unsupported `FROM` options, and invalid or reserved variant names (`base` and
+`latest`) are rejected before anything is built. It then recreates every running
+or stopped container without attaching an interactive shell. Each container
+keeps its **recorded** image, socket flags, and running/stopped status, which is
+verified after replacement. Custom images are not rebuilt, but containers using
+them are recreated from their recorded image reference. Manual Podman
+customizations not recorded by Mesa are not reconstructed.
+
+Confirmation is required even when no containers are eligible; `--yes` skips
+it. Persistent host data is kept, but container-layer changes are lost and
+running containers are interrupted. Entries with missing image or socket
+metadata are skipped rather than assigned current defaults. A build failure
+prevents all recreation; individual recreation failures are reported after the
+remaining containers have been attempted. Skipped entries or failures produce
+a nonzero exit status.
+
+Replacement is **not transactional**: Podman may remove the old container before
+a failed replacement, and a stop failure can leave the replacement running.
+The script reports these failures and whether the current container is running,
+stopped, or missing when that can be determined; persistent host directories
+are not deleted.
+
 ### Running GUI apps
 
 ```sh
