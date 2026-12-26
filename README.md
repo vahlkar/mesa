@@ -55,7 +55,7 @@ Named environments are fully isolated from each other:
 ./mesa new lab          # creates container "mesa-lab"
 ./mesa shell lab        # attaches to it
 ./mesa stop lab         # stops the container (data is kept)
-./mesa rm lab           # destroys the environment: container and data
+./mesa rm lab           # removes the container, keeps data
 ```
 
 ## Commands
@@ -85,7 +85,8 @@ An environment exists as long as its data workspace exists
 - `mesa stop` leaves the container in a stopped state, so anything installed
   inside the container outside `/workspace` (system packages, conda
   environments, home-directory changes) survives and is back when you attach
-  again.
+  again. The exception is `/tmp` in built-in images: it is a tmpfs recreated
+  on every container start.
 - `mesa rm <name>` removes the container and keeps all data — the next
   `mesa shell <name>` recreates a pristine container from the environment's
   image and mounts the existing data. State inside the container itself is
@@ -121,10 +122,21 @@ only bind-mounted ("grafted") into the container when you ask for it, on
 
 | Flag | Grafted into the container | What it enables |
 | --- | --- | --- |
-| `--gui` | Wayland socket, `/tmp/.X11-unix`, `/dev/dri` (GPU) | Graphical apps, hardware-accelerated rendering |
+| `--gui` | Wayland socket, X11 directory (linked at `/tmp/.X11-unix`), `/dev/dri` (GPU) | Graphical apps, hardware-accelerated rendering |
 | `--audio` | `pipewire-0`, `pulse/native` | Host audio |
 | `--bus` | session D-Bus (`bus`) | Portals, notifications — and everything else on your session bus |
 | `--ssh-agent` | `ssh` | Host SSH agent (your host keys become usable from inside) |
+
+Built-in images also mount a fresh tmpfs at `/tmp` on every container start.
+To avoid depending on nested mount order, the host X11 directory is bind-mounted
+at `/home/researcher/.mesa/x11`, outside every tmpfs. The image entrypoint then
+creates `/tmp/.X11-unix` as a symlink to that directory after all mounts are
+established, preserving the standard X11 path. Custom images retain the previous
+direct-bind behavior and do not get the `/tmp` tmpfs.
+
+This arrangement requires rebuilding the base image and every variant, then
+recreating existing containers; older built-in images do not contain the
+entrypoint.
 
 Each flag has a `--no-...` negation for switching a set on recreate, e.g.
 `--no-gui --audio`. New environments use the configured default set
@@ -308,11 +320,14 @@ use the configured default and record it on their next container creation.
 
 ## Tests
 
-Run the agent-instruction regression tests (no container runtime required):
+Run the regression tests (no container runtime required):
 
 ```sh
 python -m unittest discover -s tests -v
 ```
+
+These tests mock Podman argument generation. Actual tmpfs stop/start behavior
+and X11 socket access still require an integration test on a Podman host.
 
 ## License
 

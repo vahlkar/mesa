@@ -17,6 +17,8 @@
 | `/home/researcher/.local/share/fish` | `~/.local/share/mesa/<name>/fish` | Fish state, including history |
 | `/home/researcher/.java/.userPrefs` | `~/.local/share/mesa/<name>/java-prefs` | Java preferences, including the Burp Suite license in the security image |
 
-These are the only persistent storage mounts. Other writes—including home-directory tool installs, global uv/pipx/npm packages, micromamba environments, caches, and runtime-installed browsers—live in the container layer. They survive stopping and starting the same container, but are lost when it is removed or recreated. Image-baked content returns from the image on recreation.
+These are the only persistent storage mounts. In built-in images, `/tmp` is a fresh tmpfs on every container start, so files written there do **not** survive stopping and starting the same container. When GUI integration is enabled, `/tmp/.X11-unix` is a symlink to `/home/researcher/.mesa/x11`, where the host X11 directory is bind-mounted; the image entrypoint recreates this link after mounts on every start.
+
+Apart from `/tmp`, other writes—including home-directory tool installs, global uv/pipx/npm packages, micromamba environments, caches, and runtime-installed browsers—live in the container layer. They survive stopping and starting the same container, but are lost when it is removed or recreated. Image-baked content returns from the image on recreation.
 
 Put projects, package environments, and other data that must survive container recreation under `/workspace`. Removing the container preserves the host directories above; deleting the whole environment also deletes them. Do not read or disclose credentials or tokens under `~/.vibe`.

@@ -20,6 +20,10 @@ RUN pacman -Syu --noconfirm && pacman -S --noconfirm --needed \
         python python-pipx python-filelock uv && \
     pacman -Scc --noconfirm          # clean cache -> small image
 
+# Create the X11 compatibility symlink after Podman has established all mounts.
+COPY mesa-entrypoint.sh /usr/local/bin/mesa-entrypoint
+RUN chmod 0755 /usr/local/bin/mesa-entrypoint
+
 # Non-root user matching your host UID (avoids root-owned files in the bind mount)
 ARG HOST_UID=1000
 RUN useradd -m -u "${HOST_UID}" -G wheel -s /usr/bin/fish researcher && chown -R researcher /home/researcher
@@ -38,5 +42,6 @@ RUN "$HOME/.dotfiles/install" generic || echo "Ignoring errors."
 # Mistral Vibe coding agent, installed as the researcher user via uv (from extra)
 RUN uv tool install mistral-vibe
 
-# Default: drop into an interactive shell
+# Set up runtime links, then keep the container alive for mesa shell/gui.
+ENTRYPOINT ["/usr/local/bin/mesa-entrypoint"]
 CMD ["/usr/bin/sleep", "infinity"]

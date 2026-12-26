@@ -314,6 +314,9 @@ AGENT_IMAGE_LAYERS = {
     "localhost/mesa:ide": ("base", "dev", "ide"),
     "localhost/mesa:security": ("base", "dev", "security"),
 }
+BUILTIN_IMAGES = frozenset(AGENT_IMAGE_LAYERS)
+TMP_TMPFS_ARG = "--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,notmpcopyup"
+X11_SOCKET_DIR = "/home/researcher/.mesa/x11"
 AGENT_INSTRUCTIONS_START = "<!-- mesa:instructions:start -->"
 AGENT_INSTRUCTIONS_END = "<!-- mesa:instructions:end -->"
 
@@ -650,6 +653,7 @@ def create_container(name, image, sockets):
     if not image_exists(image):
         die_missing_image(image)
     install_agent_instructions(name, image)
+    builtin_image = image in BUILTIN_IMAGES
     ws = workspace_dir(name)
     runtime_dir = f"/run/user/{HOST_UID}"
     args = [
@@ -664,14 +668,28 @@ def create_container(name, image, sockets):
         f"--tmpfs={runtime_dir}:U,mode=0700",
         "-e", f"XDG_RUNTIME_DIR={runtime_dir}",
     ]
+    if builtin_image:
+        # Built-in images start with a fresh /tmp on every start. Their
+        # entrypoint recreates the X11 compatibility link after all mounts.
+        args.append(TMP_TMPFS_ARG)
     if "gui" in sockets:
         args += [
             "-e", f"WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY', '')}",
             "-e", f"DISPLAY={os.environ.get('DISPLAY', '')}",
             *wayland_socket_args(),
-            "-v", "/tmp/.X11-unix:/tmp/.X11-unix:Z",
-            "-v", "/dev/dri:/dev/dri",
         ]
+        if builtin_image:
+            # Podman does not reliably preserve CLI order while normalizing
+            # mounts. Avoid a nested /tmp mount entirely: bind X11 outside
+            # every tmpfs, then let the entrypoint create /tmp/.X11-unix.
+            args += [
+                "-e", f"MESA_X11_SOCKET_DIR={X11_SOCKET_DIR}",
+                "-v", f"/tmp/.X11-unix:{X11_SOCKET_DIR}:Z",
+            ]
+        else:
+            # Custom images do not necessarily contain the mesa entrypoint.
+            args += ["-v", "/tmp/.X11-unix:/tmp/.X11-unix:Z"]
+        args += ["-v", "/dev/dri:/dev/dri"]
     args += audio_graft_args(sockets)
     args += graft_socket_args(sockets, "bus", [("bus", "DBUS_SESSION_BUS_ADDRESS=unix:path={sock}")])
     args += graft_socket_args(sockets, "ssh-agent", [("ssh", "SSH_AUTH_SOCK={sock}")])
